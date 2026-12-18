@@ -8,6 +8,8 @@ import {
 } from "../data/interactiveCards";
 import { saveMockInteractiveCardFeedback } from "../services/mockInteractiveCardFeedback";
 
+const THANK_YOU_DELAY_MS = 1500;
+
 export default function InteractivePlayerCards({
   contentId,
   videoRef,
@@ -21,11 +23,12 @@ export default function InteractivePlayerCards({
   const [commentOpen, setCommentOpen] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState("");
   const [timerPaused, setTimerPaused] = useState(false);
-  const [shortcutRevealed, setShortcutRevealed] = useState(false);
   const cardRef = useRef(null);
+  const sectionRef = useRef(null);
   const activeResourceRef = useRef(activeResource);
   const activationTimerRef = useRef(null);
   const dismissalTimerRef = useRef(null);
+  const thankYouTimerRef = useRef(null);
   const remainingTimeRef = useRef(interactiveCardTiming.visibleDurationMs);
   const timerStartedAtRef = useRef(0);
   const pointerInsideRef = useRef(false);
@@ -36,6 +39,12 @@ export default function InteractivePlayerCards({
     cardRef.current = card;
     activeResourceRef.current = activeResource;
   }, [activeResource, card]);
+
+  const closeCard = useCallback(() => {
+    window.clearTimeout(thankYouTimerRef.current);
+    thankYouTimerRef.current = null;
+    setCard(null);
+  }, []);
 
   const showCard = useCallback((type, resource) => {
     cardSequenceRef.current += 1;
@@ -70,7 +79,6 @@ export default function InteractivePlayerCards({
       ) return;
 
       event.preventDefault();
-      setShortcutRevealed(true);
       showCard("feedback", activeResourceRef.current);
     }
 
@@ -129,7 +137,6 @@ export default function InteractivePlayerCards({
     if (!video) return undefined;
 
     function handleVideoEnded() {
-      if (!shortcutRevealed) return;
       showCard("recommendation", activeResourceRef.current);
     }
 
@@ -146,10 +153,10 @@ export default function InteractivePlayerCards({
       video.removeEventListener("ended", handleVideoEnded);
       video.removeEventListener("play", handleVideoPlay);
     };
-  }, [showCard, shortcutRevealed, videoRef]);
+  }, [showCard, videoRef]);
 
   useEffect(() => {
-    if (!activation || !shortcutRevealed) return undefined;
+    if (!activation) return undefined;
 
     if (activationTimerRef.current !== null) {
       window.clearTimeout(activationTimerRef.current);
@@ -166,19 +173,21 @@ export default function InteractivePlayerCards({
         activationTimerRef.current = null;
       }
     };
-  }, [activation, shortcutRevealed, showCard]);
+  }, [activation, showCard]);
 
   useEffect(() => () => {
-    if (activationTimerRef.current !== null) {
-      window.clearTimeout(activationTimerRef.current);
-    }
-    if (dismissalTimerRef.current !== null) {
-      window.clearTimeout(dismissalTimerRef.current);
-    }
+    window.clearTimeout(activationTimerRef.current);
+    window.clearTimeout(dismissalTimerRef.current);
+    window.clearTimeout(thankYouTimerRef.current);
   }, []);
 
+  // O card entra em foco para quem navega por controle remoto achá-lo sem procurar com Tab.
+  useEffect(() => {
+    if (card) sectionRef.current?.focus({ preventScroll: true });
+  }, [card]);
+
   function persistFeedback(nextRating, nextComment) {
-    if (!card || card.type !== "feedback") return;
+    if (!card || card.type !== "feedback") return false;
 
     try {
       saveMockInteractiveCardFeedback({
@@ -200,7 +209,22 @@ export default function InteractivePlayerCards({
   function handleRatingChange(value) {
     setRating(value);
     const saved = persistFeedback(value, comment);
-    if (saved && !commentOpen) setCard(null);
+    // Fecha só depois do agradecimento aparecer: fechar na hora engolia a confirmação.
+    if (saved && !commentOpen) {
+      window.clearTimeout(thankYouTimerRef.current);
+      thankYouTimerRef.current = window.setTimeout(closeCard, THANK_YOU_DELAY_MS);
+    }
+  }
+
+  function handleRatingKeyDown(event) {
+    const delta = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+    if (!delta) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    const next = Math.min(5, Math.max(1, (rating || 0) + delta));
+    setRating(next);
+    event.currentTarget.querySelector(`[data-star="${next}"]`)?.focus();
   }
 
   function handleCommentSubmit(event) {
@@ -208,8 +232,16 @@ export default function InteractivePlayerCards({
     if (!comment.trim()) return;
     if (persistFeedback(rating, comment.trim())) {
       setCommentOpen(false);
-      setCard(null);
+      window.clearTimeout(thankYouTimerRef.current);
+      thankYouTimerRef.current = window.setTimeout(closeCard, THANK_YOU_DELAY_MS);
     }
+  }
+
+  function handleKeyDown(event) {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeCard();
   }
 
   function handlePointerEnter() {
@@ -243,18 +275,24 @@ export default function InteractivePlayerCards({
 
   return (
     <section
+      ref={sectionRef}
+      tabIndex={-1}
       className="interactive-player-card-position"
       aria-label={isRecommendation ? "Sugestão de conteúdo" : "Avaliação de acessibilidade"}
       aria-live="polite"
+      onKeyDown={handleKeyDown}
       onPointerEnter={handlePointerEnter}
       onPointerLeave={handlePointerLeave}
       onFocusCapture={handleFocusCapture}
       onBlurCapture={handleBlurCapture}
     >
-      <div
-        className={`interactive-player-card-shell${timerPaused ? " timer-paused" : ""}`}
-        style={{ "--card-duration": `${interactiveCardTiming.visibleDurationMs}ms` }}
-      >
+      <div className={`interactive-player-card-shell${timerPaused ? " timer-paused" : ""}`}>
+        <div
+          className="interactive-card-countdown"
+          style={{ "--card-duration": `${interactiveCardTiming.visibleDurationMs}ms` }}
+          aria-hidden="true"
+        />
+
         <div className="interactive-player-card">
           {isRecommendation ? (
             <>
@@ -271,28 +309,38 @@ export default function InteractivePlayerCards({
           ) : (
             <>
               <h2>{accessibilityFeedbackQuestions[card.resource] || "O que você achou deste recurso?"}</h2>
-              <div className="interactive-card-rating" role="group" aria-label="Avalie de uma a cinco estrelas">
+              <div
+                className="interactive-card-rating"
+                role="radiogroup"
+                aria-label="Avalie de uma a cinco estrelas"
+                onKeyDown={handleRatingKeyDown}
+              >
                 {[1, 2, 3, 4, 5].map((value) => (
                   <button
                     key={value}
                     type="button"
+                    role="radio"
+                    data-star={value}
                     className="interactive-card-star"
                     aria-label={`${value} ${value === 1 ? "estrela" : "estrelas"}`}
-                    aria-pressed={rating === value}
+                    aria-checked={rating === value}
+                    tabIndex={rating === value || (!rating && value === 1) ? 0 : -1}
                     onClick={() => handleRatingChange(value)}
                   >
                     <Star
-                      size={42}
+                      size={28}
                       fill={rating >= value ? "currentColor" : "none"}
                     />
                   </button>
                 ))}
               </div>
+
               {feedbackMessage && (
                 <p className="interactive-card-feedback-message" role="status">
                   {feedbackMessage}
                 </p>
               )}
+
               {!commentOpen ? (
                 <button
                   type="button"
@@ -321,26 +369,13 @@ export default function InteractivePlayerCards({
                   </div>
                 </form>
               )}
+
               <p className="interactive-card-mock-note">
                 Feedback de demonstração salvo somente neste navegador.
               </p>
             </>
           )}
         </div>
-        <svg
-          className="interactive-card-countdown"
-          viewBox="0 0 100 100"
-          preserveAspectRatio="none"
-          aria-hidden="true"
-        >
-          <defs>
-            <linearGradient id="interactive-card-gradient" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stopColor="#9b5cff" />
-              <stop offset="100%" stopColor="#46dce8" />
-            </linearGradient>
-          </defs>
-          <rect x="1" y="1" width="98" height="98" rx="8" pathLength="100" />
-        </svg>
       </div>
     </section>
   );

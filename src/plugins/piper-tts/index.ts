@@ -80,7 +80,8 @@ export class PiperTTSPlugin implements PluginContract {
 
     const selection = selectItemsForSynthesis(
       inputAssets,
-      options.targetItemId
+      options.targetItemId,
+      options.targetItemIds
     );
 
     const { allItems, itemsToProcess } = selection;

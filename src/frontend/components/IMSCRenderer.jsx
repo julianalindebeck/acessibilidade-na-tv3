@@ -1,5 +1,5 @@
 
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import imsc from "imsc/dist/imsc.all.min.js";
 
 const STYLE_ATTRIBUTES = {
@@ -104,9 +104,31 @@ function captionDataToTtml(captionData) {
   return `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling" xmlns:ttp="http://www.w3.org/ns/ttml#parameter" xml:lang="${escapeXml(captionData.metadata?.language || "pt-BR")}" ttp:timeBase="media"><head><styling>${styleXml}</styling><layout>${regionXml}</layout></head><body>${subtitleXml}</body></tt>`;
 }
 
+/**
+ * Assinatura do conteúdo da legenda. Durante a geração, o player remonta o objeto a cada consulta;
+ * sem comparar o conteúdo, o documento seria reinterpretado (e a legenda piscaria) a cada 1,2 s.
+ */
+function captionDataSignature(captionData) {
+  const subtitles = captionData?.subtitles;
+  if (!Array.isArray(subtitles) || subtitles.length === 0) return "empty";
+  const last = subtitles[subtitles.length - 1];
+  return `${subtitles.length}:${last.begin}:${last.end}:${last.text?.length ?? 0}`;
+}
+
 export default function IMSCRenderer({ captionUrl, captionData, videoRef }) {
   const subtitlesContainerRef = useRef(null);
   const ttmlDocRef = useRef(null);
+  const renderedIntervalRef = useRef(null);
+  const dataSignature = useMemo(
+    () => (captionData ? captionDataSignature(captionData) : null),
+    [captionData]
+  );
+  // Mantém o objeto corrente acessível sem reexecutar o efeito quando só a identidade muda.
+  // Declarado antes do efeito principal para já estar atualizado quando ele rodar.
+  const captionDataRef = useRef(captionData);
+  useEffect(() => {
+    captionDataRef.current = captionData;
+  });
 
   useEffect(() => {
     const video = videoRef?.current;
@@ -115,44 +137,70 @@ export default function IMSCRenderer({ captionUrl, captionData, videoRef }) {
     if (!video || !container) return;
 
     // Limpa as legendas quando não houver arquivo selecionado.
-    if (!captionUrl && !captionData) {
-      container.innerHTML = "";
+    if (!captionUrl && !dataSignature) {
+      container.replaceChildren();
       ttmlDocRef.current = null;
+      renderedIntervalRef.current = null;
       return;
     }
 
     let isMounted = true;
 
-    // Renderiza a legenda correspondente ao tempo atual do vídeo.
-    const renderCaptions = () => {
-      if (!isMounted) return;
+    /**
+     * Desenha numa camada nova e só então descarta a anterior: limpar antes de renderizar deixa um
+     * quadro em branco a cada atualização.
+     */
+    const paint = (isd) => {
+      const layer = document.createElement("div");
+      layer.style.cssText = "position:absolute;inset:0;";
+      container.appendChild(layer);
 
       try {
-        const currentTime = video.currentTime;
-
-        if (!ttmlDocRef.current) return;
-        const isd = imsc.generateISD(
-          ttmlDocRef.current,
-          currentTime
-        );
-
-        container.innerHTML = "";
-
-        imsc.renderHTML(isd, container);
+        imsc.renderHTML(isd, layer);
       } catch (error) {
-        console.error(
-          "Erro ao renderizar legenda TTML:",
-          error
-        );
+        layer.remove();
+        throw error;
+      }
+
+      while (container.firstChild && container.firstChild !== layer) {
+        container.removeChild(container.firstChild);
+      }
+    };
+
+    // Índice do intervalo ativo: entre dois tempos significativos nada muda na tela.
+    const activeInterval = (currentTime) => {
+      const doc = ttmlDocRef.current;
+      if (!doc) return -1;
+      const times = doc.getMediaTimeEvents?.() || [];
+      let index = -1;
+      for (let position = 0; position < times.length; position += 1) {
+        if (times[position] <= currentTime) index = position;
+        else break;
+      }
+      return index;
+    };
+
+    const renderCaptions = (force = false) => {
+      if (!isMounted || !ttmlDocRef.current) return;
+
+      const currentTime = video.currentTime;
+      const interval = activeInterval(currentTime);
+      if (!force && interval === renderedIntervalRef.current) return;
+      renderedIntervalRef.current = interval;
+
+      try {
+        paint(imsc.generateISD(ttmlDocRef.current, currentTime));
+      } catch (error) {
+        console.error("Erro ao renderizar legenda TTML:", error);
       }
     };
 
     // Carrega e interpreta o arquivo TTML.
     const loadCaptions = async () => {
       try {
-        if (captionData) {
-          ttmlDocRef.current = imsc.fromXML(captionDataToTtml(captionData));
-          renderCaptions();
+        if (captionDataRef.current) {
+          ttmlDocRef.current = imsc.fromXML(captionDataToTtml(captionDataRef.current));
+          renderCaptions(true);
           return;
         }
 
@@ -170,28 +218,36 @@ export default function IMSCRenderer({ captionUrl, captionData, videoRef }) {
 
         ttmlDocRef.current = imsc.fromXML(xmlString);
 
-        renderCaptions();
+        renderCaptions(true);
       } catch (error) {
         console.error("Erro ao carregar arquivo TTML:", error);
       }
     };
 
+    const handleTimeUpdate = () => renderCaptions();
+    const handleSeeked = () => renderCaptions(true);
+
     // Atualiza as legendas durante a reprodução e navegação no vídeo.
-    video.addEventListener("timeupdate", renderCaptions);
-    video.addEventListener("seeked", renderCaptions);
+    video.addEventListener("timeupdate", handleTimeUpdate);
+    video.addEventListener("seeked", handleSeeked);
 
     loadCaptions();
 
     return () => {
       isMounted = false;
 
-      video.removeEventListener("timeupdate", renderCaptions);
-      video.removeEventListener("seeked", renderCaptions);
-
-      ttmlDocRef.current = null;
-      container.replaceChildren();
+      video.removeEventListener("timeupdate", handleTimeUpdate);
+      video.removeEventListener("seeked", handleSeeked);
     };
-  }, [captionData, captionUrl, videoRef]);
+  }, [captionUrl, dataSignature, videoRef]);
+
+  useEffect(
+    () => () => {
+      ttmlDocRef.current = null;
+      renderedIntervalRef.current = null;
+    },
+    []
+  );
 
   return (
     <div

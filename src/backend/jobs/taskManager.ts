@@ -12,6 +12,7 @@ import { assetService } from '../services/assetService';
 import { projectService } from '../services/projectService';
 import { execSync } from 'child_process';
 import { applyWhisperPartialUpdate, type WhisperPartialUpdate } from './whisperProgress';
+import { applyAdPartialCue, isAdPartialUpdate, type AdPartialUpdate } from './adProgress';
 
 const DEPENDENCY_POLL_MS = 100;
 
@@ -274,8 +275,10 @@ class TaskManager {
         projectName: projectTitle,
         signal,
         taskId: id,
-        onPartialUpdate: (update: WhisperPartialUpdate) => {
-          if (task.status !== 'cancelled') applyWhisperPartialUpdate(task, update);
+        onPartialUpdate: (update: WhisperPartialUpdate | AdPartialUpdate) => {
+          if (task.status === 'cancelled') return;
+          if (isAdPartialUpdate(update)) applyAdPartialCue(task, update);
+          else applyWhisperPartialUpdate(task, update);
         },
         onRegisterChildProcess: (child: any) => {
           if (child && child.pid) {

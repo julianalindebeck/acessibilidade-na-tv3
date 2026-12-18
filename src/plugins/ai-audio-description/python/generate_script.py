@@ -1,7 +1,12 @@
 """Gera um roteiro de audiodescrição com Whisper local e Ollama.
 
-stdout: JSON {"cues": [{"start", "end", "text"}], "warnings": [...]}
+stdout: um evento JSON por linha, publicado assim que fica pronto:
+  {"event": "cue", "start": 12.4, "end": 15.1, "text": "..."}
+  {"event": "done", "warnings": [{"stage", "start", "end", "error"}]}
 stderr: logs e progresso no formato "[NN%] mensagem".
+
+O player consome as cues uma a uma para sintetizar e liberar a audiodescrição em partes, sem
+esperar o roteiro inteiro.
 """
 
 from __future__ import annotations
@@ -110,11 +115,44 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--language", default="pt-BR")
-    parser.add_argument("--whisper-model", default="small")
+    parser.add_argument("--whisper-model", default="base")
     parser.add_argument("--segments-json", help="legenda existente (pula o Whisper)")
-    parser.add_argument("--max-frames", type=int, default=ad.MAX_GAP_FRAMES)
+    parser.add_argument("--max-frames", type=int, default=1)
+    parser.add_argument("--max-segments", type=int, default=10, help="teto de descrições no vídeo")
+    parser.add_argument("--max-output-tokens", type=int, default=80)
     parser.add_argument("--temperature", type=float, help="temperatura do modelo (padrão: a do servidor)")
     return parser
+
+
+def _emit(**payload) -> None:
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def _largest_gaps(gaps: list, limit: int) -> list:
+    """Mantém só as maiores pausas, em ordem de tempo.
+
+    Cada pausa custa uma chamada ao modelo de visão; as maiores comportam as descrições mais úteis
+    e o teto deixa o tempo total previsível.
+    """
+    if limit <= 0 or len(gaps) <= limit:
+        return gaps
+    selected = sorted(gaps, key=lambda gap: gap.duration, reverse=True)[:limit]
+    return sorted(selected, key=lambda gap: gap.start)
+
+
+def _simplify_engine(max_segments: int, max_output_tokens: int) -> None:
+    """Corta o que o engine faz de mais caro para rodar em CPU.
+
+    A detecção de cortes decodifica o vídeo inteiro e só serve para dividir pausas e montar frames
+    de "catch-up"; sem ela, as duas coisas viram no-op e sobra uma chamada por pausa.
+    """
+    ad.ffmpeg.detect_shots = lambda *_args, **_kwargs: []
+    ad.openai_transport.MAX_OUTPUT_TOKENS = max_output_tokens
+
+    original_find_gaps = ad.find_gaps
+    ad.find_gaps = lambda *args, **kwargs: _largest_gaps(
+        original_find_gaps(*args, **kwargs), max_segments
+    )
 
 
 def main() -> int:
@@ -132,8 +170,9 @@ def main() -> int:
     # Mantém as descrições curtas o suficiente para a síntese local de voz.
     ad.WORDS_PER_SECOND = float(os.environ.get("AIAD_WORDS_PER_SECOND") or 3.2)
     ad.MIN_GAP = float(os.environ.get("AIAD_MIN_GAP") or 1.2)
-    ad.MAX_GAP_FRAMES = max(2, args.max_frames)
+    ad.MAX_GAP_FRAMES = max(1, args.max_frames)
     ad.MAX_CATCHUP_FRAMES = max(ad.MIN_CATCHUP_FRAMES, args.max_frames)
+    _simplify_engine(args.max_segments, args.max_output_tokens)
     _log_model_calls()
 
     speech = (
@@ -141,11 +180,13 @@ def main() -> int:
         if args.segments_json
         else WhisperSpeech(args.whisper_model, args.language.split("-")[0])
     )
+    # Uma pausa que demora mais de 60 s não vai caber na demo; melhor falhar essa e seguir para a
+    # próxima do que gastar minutos em retries.
     client = OpenAI(
         base_url=args.base_url,
         api_key="ollama",
-        timeout=180.0,
-        max_retries=3,
+        timeout=60.0,
+        max_retries=1,
     )
     if args.temperature is not None:
         # O engine não define temperatura (o upstream usa GPT-5, que só aceita a padrão);
@@ -155,6 +196,14 @@ def main() -> int:
         )
     print(f"[2%] Modelo de visão: {args.model} em {args.base_url}", file=sys.stderr, flush=True)
     _check_model(client, args.base_url, args.model)
+
+    def publish(description) -> None:
+        _emit(
+            event="cue",
+            start=round(description.gap.start, 2),
+            end=round(description.gap.end, 2),
+            text=description.text,
+        )
 
     with tempfile.TemporaryDirectory(prefix="aiad_") as workspace:
         try:
@@ -166,20 +215,20 @@ def main() -> int:
                 model=args.model,
                 workspace=workspace,
                 progress=_progress,
+                on_description=publish,
             )
         except ad.ADError as exc:
             if exc.code == ad.EXIT_NO_GAPS and (STATS["failures"] or STATS["skips"]):
                 raise ad.ADError(_explain_no_descriptions(), exc.code) from exc
             raise
 
-    payload = {
-        "cues": [{"start": c.start, "end": c.end, "text": c.text} for c in result.cues],
-        "warnings": [
+    _emit(
+        event="done",
+        warnings=[
             {"stage": w.stage, "start": w.start, "end": w.end, "error": w.error}
             for w in result.warnings
         ],
-    }
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+    )
     return 0
 
 

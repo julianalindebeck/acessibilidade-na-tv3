@@ -31,10 +31,16 @@ button {
   cursor: pointer;
 }
 
+/* Foco de TV: precisa ser visível a alguns metros de distância, em qualquer fundo. */
 button:focus-visible,
-input:focus-visible {
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:not([tabindex="-1"]):focus-visible {
   outline: 3px solid #54c5ff;
-  outline-offset: 4px;
+  outline-offset: 3px;
+  box-shadow: 0 0 0 6px rgba(84, 197, 255, 0.28);
 }
 
 /* =====================================
@@ -1638,9 +1644,9 @@ input:focus-visible {
    NAVEGAÇÃO POR CONTROLE / TECLADO
 ===================================== */
 
-.profile-card:focus,
-.add-profile-card:focus,
-.profile-edit-bottom button:focus {
+.profile-card:focus-visible,
+.add-profile-card:focus-visible,
+.profile-edit-bottom button:focus-visible {
   outline: 3px solid #83d9ff;
   outline-offset: 5px;
   position: relative;
@@ -2028,53 +2034,56 @@ input:focus-visible {
   top: 24px;
   right: 24px;
   z-index: 12;
-  width: min(620px, calc(100% - 32px));
+  width: min(360px, calc(100% - 32px));
+}
+
+.interactive-player-card-position:focus {
+  outline: none;
 }
 
 .interactive-player-card-shell {
   position: relative;
-  padding: 3px;
-  border-radius: 12px;
+  overflow: hidden;
+  padding: 2px;
+  border-radius: 14px;
   background: linear-gradient(135deg, #9b5cff 0%, #526985 48%, #46dce8 100%);
-  box-shadow: 0 7px 22px rgba(0, 0, 0, 0.34);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
 }
 
 .interactive-player-card {
   position: relative;
   z-index: 1;
-  min-height: 260px;
   display: flex;
   flex-direction: column;
-  justify-content: center;
   gap: 14px;
-  padding: 28px 34px 24px;
+  padding: 20px 22px 16px;
   border-radius: 12px;
   color: white;
-  background: #43566f;
+  background: #2f3f52;
 }
 
 .interactive-player-card h2 {
   margin: 0;
-  font-size: 24px;
-  line-height: 1.2;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
 }
 
 .interactive-player-card > p {
   margin: 0;
-  font-size: 20px;
+  font-size: 15px;
   line-height: 1.45;
-  text-align: center;
 }
 
 .interactive-card-explore {
-  min-width: 90px;
-  min-height: 26px;
-  padding: 4px 14px;
+  align-self: flex-start;
+  min-height: 40px;
+  padding: 9px 20px;
   border: 0;
-  border-radius: 7px;
-  color: #43566f;
+  border-radius: 8px;
+  color: #2f3f52;
   background: #fff;
-  font-size: 10px;
+  font-size: 14px;
   font-weight: 700;
 }
 
@@ -2084,36 +2093,36 @@ input:focus-visible {
 
 .interactive-card-rating {
   display: flex;
-  justify-content: center;
-  gap: 8px;
-  margin: 4px 0;
+  gap: 4px;
+  margin: -2px 0 0 -8px;
 }
 
 .interactive-card-star {
   display: grid;
-  width: 32px;
-  height: 32px;
+  width: 44px;
+  height: 44px;
   place-items: center;
   padding: 0;
   border: 0;
+  border-radius: 8px;
   color: white;
   background: transparent;
 }
 
 .interactive-card-star:hover,
-.interactive-card-star[aria-pressed="true"] {
+.interactive-card-star[aria-checked="true"] {
   color: #ffe082;
 }
 
 .interactive-card-comment-trigger {
   width: 100%;
-  min-height: 36px;
-  padding: 7px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.9);
-  border-radius: 7px;
+  min-height: 40px;
+  padding: 9px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  border-radius: 8px;
   color: white;
   background: transparent;
-  font-size: 20px;
+  font-size: 14px;
   font-weight: 600;
 }
 
@@ -2122,54 +2131,56 @@ input:focus-visible {
 }
 
 .interactive-card-feedback-message {
-  margin: 0 !important;
+  margin: 0;
   color: #d7f6ff;
-  font-size: 20px !important;
+  font-size: 15px;
 }
 
 .interactive-card-mock-note {
-  margin: 7px 0 0 !important;
-  color: #d1d9e3;
-  font-size: 10px !important;
+  margin: 0;
+  color: #b9c4d2;
+  font-size: 12px;
+  line-height: 1.35;
 }
 
 .interactive-card-comment-form {
   display: grid;
-  gap: 5px;
+  gap: 6px;
   text-align: left;
 }
 
 .interactive-card-comment-form label {
-  font-size: 9px;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .interactive-card-comment-form textarea {
   width: 100%;
-  min-height: 56px;
+  min-height: 72px;
   resize: vertical;
-  padding: 6px;
+  padding: 8px 10px;
   border: 1px solid rgba(255, 255, 255, 0.7);
-  border-radius: 5px;
+  border-radius: 8px;
   color: #263850;
   background: white;
-  font-size: 10px;
+  font-family: inherit;
+  font-size: 14px;
 }
 
 .interactive-card-comment-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 8px;
 }
 
 .interactive-card-comment-actions button {
-  min-height: 23px;
-  padding: 3px 8px;
+  min-height: 36px;
+  padding: 8px 16px;
   border: 0;
-  border-radius: 5px;
-  color: #43566f;
+  border-radius: 8px;
+  color: #2f3f52;
   background: white;
-  font-size: 9px;
+  font-size: 14px;
   font-weight: 700;
 }
 
@@ -2178,32 +2189,27 @@ input:focus-visible {
   opacity: 0.55;
 }
 
+/* Barra de contagem regressiva: substitui o SVG que era esticado por preserveAspectRatio="none". */
 .interactive-card-countdown {
   position: absolute;
+  top: 0;
+  left: 0;
   z-index: 2;
-  inset: -4px;
-  width: calc(100% + 8px);
-  height: calc(100% + 8px);
-  overflow: visible;
+  width: 100%;
+  height: 4px;
+  transform-origin: left center;
+  background: linear-gradient(90deg, #9b5cff 0%, #46dce8 100%);
+  animation: interactive-card-countdown var(--card-duration) linear forwards;
   pointer-events: none;
 }
 
-.interactive-card-countdown rect {
-  fill: none;
-  stroke: url("#interactive-card-gradient");
-  stroke-width: 1.4;
-  stroke-dasharray: 100 100;
-  stroke-linecap: round;
-  animation: interactive-card-countdown var(--card-duration) linear forwards;
-}
-
-.interactive-player-card-shell.timer-paused .interactive-card-countdown rect {
+.interactive-player-card-shell.timer-paused .interactive-card-countdown {
   animation-play-state: paused;
 }
 
 @keyframes interactive-card-countdown {
   to {
-    stroke-dasharray: 0 100;
+    transform: scaleX(0);
   }
 }
 
@@ -2791,7 +2797,7 @@ input:focus-visible {
   flex: 1;
 }
 
-.generation-status-card,
+.generation-status-badge,
 .generation-restart-card {
   position: fixed;
   right: 24px;
@@ -2806,6 +2812,53 @@ input:focus-visible {
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }
 
+/* Indicador discreto: só o giro e a porcentagem, sem tapar o vídeo. */
+.generation-status-badge {
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 999px;
+  background: rgba(16, 16, 16, 0.82);
+  backdrop-filter: blur(4px);
+}
+
+/* Retorno rápido do controle remoto (volume, avanço) sobre o vídeo. */
+.player-hint-badge {
+  position: fixed;
+  bottom: 24px;
+  left: 24px;
+  z-index: 45;
+  padding: 10px 16px;
+  border-radius: 999px;
+  color: white;
+  background: rgba(16, 16, 16, 0.82);
+  font-size: 15px;
+  font-weight: 600;
+  backdrop-filter: blur(4px);
+}
+
+.content-video-wrapper:fullscreen .player-hint-badge,
+.content-video-wrapper:-webkit-full-screen .player-hint-badge {
+  z-index: 100;
+}
+
+.generation-status-percent {
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .content-video-wrapper:fullscreen .interactive-player-card-position,
 .content-video-wrapper:-webkit-full-screen .interactive-player-card-position,
 .content-video-wrapper:fullscreen .caption-menu-container,
@@ -2813,9 +2866,9 @@ input:focus-visible {
   z-index: 30;
 }
 
-.content-video-wrapper:fullscreen .generation-status-card,
+.content-video-wrapper:fullscreen .generation-status-badge,
 .content-video-wrapper:fullscreen .generation-restart-card,
-.content-video-wrapper:-webkit-full-screen .generation-status-card,
+.content-video-wrapper:-webkit-full-screen .generation-status-badge,
 .content-video-wrapper:-webkit-full-screen .generation-restart-card {
   top: 24px;
   right: 24px;
@@ -2861,8 +2914,8 @@ input:focus-visible {
 .content-video-wrapper:-webkit-full-screen .interactive-player-card-position,
 .content-video-wrapper:fullscreen .caption-menu-container,
 .content-video-wrapper:-webkit-full-screen .caption-menu-container,
-.content-video-wrapper:fullscreen .generation-status-card,
-.content-video-wrapper:-webkit-full-screen .generation-status-card,
+.content-video-wrapper:fullscreen .generation-status-badge,
+.content-video-wrapper:-webkit-full-screen .generation-status-badge,
 .content-video-wrapper:fullscreen .generation-restart-card,
 .content-video-wrapper:-webkit-full-screen .generation-restart-card,
 .content-video-wrapper:fullscreen .generation-dialog-backdrop,
@@ -2870,26 +2923,19 @@ input:focus-visible {
   z-index: 100;
 }
 
-.generation-status-card div,
 .generation-restart-card {
   flex-direction: column;
 }
 
-.generation-status-card div {
-  display: flex;
-  gap: 3px;
-}
-
-.generation-status-card span:not(.generation-spinner),
 .generation-restart-card span {
   color: #d0d0d0;
   font-size: 14px;
 }
 
 .generation-spinner {
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
   border: 3px solid rgba(255, 255, 255, 0.18);
   border-right-color: white;
   border-bottom-color: white;
@@ -2900,6 +2946,7 @@ input:focus-visible {
 .generation-restart-card {
   display: flex;
   gap: 4px;
+  max-width: min(340px, calc(100% - 48px));
   border-left: 4px solid #a8a8a8;
 }
 
@@ -2946,13 +2993,14 @@ input:focus-visible {
   background: #777;
 }
 
+/* Nos fundos escuros o anel de foco fica mais claro, mas sem perder o destaque. */
 .tv3-screen button:focus-visible,
 .tv3-screen input:focus-visible,
 .profiles-screen button:focus-visible,
 .profiles-screen input:focus-visible,
 .settings-screen button:focus-visible,
 .settings-screen input:focus-visible {
-  outline-color: #b8b8b8;
+  outline-color: #8ad8ff;
 }
 
 .tv3-screen .nav-link.active::after {

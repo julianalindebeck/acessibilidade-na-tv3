@@ -17,6 +17,8 @@ import InteractivePlayerCards from "../components/InteractivePlayerCards";
 import ProfileMenu from "../components/ProfileMenu";
 import { useBackShortcut } from "../hooks/useBackShortcut";
 import { useAccessibilityShortcuts } from "../hooks/useAccessibilityShortcuts";
+import { useRemoteNavigation } from "../hooks/useRemoteNavigation";
+import { dedupeAdjacentCaptions, wrapCaptionText } from "../utils/captionLines";
 import {
     getPlayerAccessibility,
     getPlayerGenerationRequest,
@@ -68,6 +70,7 @@ function applyPartialCaptionUpdates(currentSegments, updates) {
         if (update.type === "segment") {
             segments.set(update.segment.id, {
                 ...update.segment,
+                text: wrapCaptionText(update.segment.text),
                 style: "sdhStyle",
                 region: "bottomCenter",
                 color: "#FFFFFF",
@@ -80,8 +83,10 @@ function applyPartialCaptionUpdates(currentSegments, updates) {
             }
         }
     }
-    return [...segments.values()].sort(
-        (left, right) => left.begin - right.begin || left.end - right.end
+    return dedupeAdjacentCaptions(
+        [...segments.values()].sort(
+            (left, right) => left.begin - right.begin || left.end - right.end
+        )
     );
 }
 
@@ -103,10 +108,11 @@ function createPartialCaptionData(subtitles) {
         regions: {
             bottomCenter: {
                 id: "bottomCenter",
-                origin: "10% 70%",
-                extent: "80% 25%",
+                origin: "10% 65%",
+                extent: "80% 30%",
                 displayAlign: "after",
                 textAlign: "center",
+                overflow: "visible",
             },
         },
         subtitles,
@@ -126,12 +132,18 @@ export default function ContentPage() {
     const generationDialogTriggerRef = useRef(null);
     const accessibilityActivationSequenceRef = useRef(0);
     const partialCcRef = useRef({ requestId: null, version: 0, subtitles: [] });
-    const ccPlaybackRef = useRef({
+    /**
+     * Controla a reprodução durante uma geração: o vídeo fica em "waiting" (pausado, com o indicador
+     * no canto) até a primeira parte do recurso ficar pronta, e aí reinicia em "playing".
+     */
+    const generationPlaybackRef = useRef({
         requestId: null,
+        resource: null,
         phase: "idle",
         resumePosition: 0,
         resumeAfterFailure: false,
     });
+    const readySegmentsRef = useRef(0);
 
     const [notice, setNotice] = useState("");
     const [showAdditionalInfo, setShowAdditionalInfo] = useState(false);
@@ -144,7 +156,11 @@ export default function ContentPage() {
     const [generationRequest, setGenerationRequest] = useState(null);
     const [generationConfirmation, setGenerationConfirmation] = useState(null);
     const [startingResource, setStartingResource] = useState(null);
-    const [restartNotice, setRestartNotice] = useState(false);
+    const [restartNotice, setRestartNotice] = useState(null);
+    /** Recurso cuja primeira parte ainda está sendo aguardada: enquanto houver, o vídeo fica pausado. */
+    const [waitingForResource, setWaitingForResource] = useState(null);
+    /** Aviso passageiro do controle remoto (volume, avanço) exibido sobre o vídeo. */
+    const [playerHint, setPlayerHint] = useState("");
     const [audioDescriptionState, setAudioDescriptionState] = useState({
         contentId,
         enabled: false,
@@ -290,18 +306,22 @@ export default function ContentPage() {
         setGenerationRequest(null);
         setGenerationConfirmation(null);
         setStartingResource(null);
+        setRestartNotice(null);
+        setWaitingForResource(null);
         setCaptionMode(null);
         setShowCaptionMenu(false);
         setAudioDescriptionState({ contentId, enabled: false });
         setAccessibilityActivation(null);
         setPlayerReadyContentId(null);
         partialCcRef.current = { requestId: null, version: 0, subtitles: [] };
-        ccPlaybackRef.current = {
+        generationPlaybackRef.current = {
             requestId: null,
+            resource: null,
             phase: "idle",
             resumePosition: 0,
             resumeAfterFailure: false,
         };
+        readySegmentsRef.current = 0;
     }, [contentId]);
 
     useEffect(() => {
@@ -329,21 +349,29 @@ export default function ContentPage() {
                         resource,
                         value: snapshot.resources[resource],
                     }))
-                    .find((item) => item.value.state === "generating" && item.value.requestId);
-                if (activeRequest?.resource === "cc") {
+                    .find(
+                        (item) =>
+                            (item.value.state === "generating" || item.value.partial) &&
+                            item.value.requestId
+                    );
+                if (activeRequest) {
                     const video = videoRef.current;
                     video?.pause();
-                    partialCcRef.current = {
+                    if (activeRequest.resource === "cc") {
+                        partialCcRef.current = {
+                            requestId: activeRequest.value.requestId,
+                            version: 0,
+                            subtitles: [],
+                        };
+                    }
+                    generationPlaybackRef.current = {
                         requestId: activeRequest.value.requestId,
-                        version: 0,
-                        subtitles: [],
-                    };
-                    ccPlaybackRef.current = {
-                        requestId: activeRequest.value.requestId,
+                        resource: activeRequest.resource,
                         phase: "waiting",
                         resumePosition: 0,
                         resumeAfterFailure: false,
                     };
+                    setWaitingForResource(activeRequest.resource);
                 }
                 setGenerationRequest(
                     activeRequest
@@ -372,7 +400,7 @@ export default function ContentPage() {
             !video ||
             !content?.videoUrl ||
             playerReadyContentId !== contentId ||
-            ccPlaybackRef.current.phase === "waiting"
+            generationPlaybackRef.current.phase === "waiting"
         ) return;
 
         video.volume = 0.1;
@@ -441,6 +469,8 @@ export default function ContentPage() {
                 return;
             }
 
+            // O vídeo espera pausado, com o indicador no canto, e reinicia do zero assim que a
+            // primeira parte do recurso ficar pronta.
             const video = videoRef.current;
             if (resource === "cc") {
                 partialCcRef.current = {
@@ -448,16 +478,17 @@ export default function ContentPage() {
                     version: 0,
                     subtitles: [],
                 };
-                ccPlaybackRef.current = {
-                    requestId: result.request.id,
-                    phase: "waiting",
-                    resumePosition: video && Number.isFinite(video.currentTime) ? video.currentTime : 0,
-                    resumeAfterFailure: Boolean(video && !video.paused),
-                };
-                video?.pause();
-            } else if (video && Number.isFinite(video.currentTime)) {
-                video.currentTime = Math.max(0, video.currentTime - 3);
             }
+            readySegmentsRef.current = 0;
+            generationPlaybackRef.current = {
+                requestId: result.request.id,
+                resource,
+                phase: "waiting",
+                resumePosition: video && Number.isFinite(video.currentTime) ? video.currentTime : 0,
+                resumeAfterFailure: Boolean(video && !video.paused),
+            };
+            video?.pause();
+            setWaitingForResource(resource);
 
             setResourceSnapshot((current) => ({
                 contentId,
@@ -502,9 +533,9 @@ export default function ContentPage() {
         let timer;
         let consecutiveErrors = 0;
 
-        function stopCcPlaybackAfterFailure() {
-            const playback = ccPlaybackRef.current;
-            if (generationRequest.resource !== "cc" || playback.requestId !== generationRequest.id) return;
+        function stopPlaybackAfterFailure() {
+            const playback = generationPlaybackRef.current;
+            if (playback.requestId !== generationRequest.id) return;
 
             const video = videoRef.current;
             if (playback.phase === "waiting") {
@@ -520,38 +551,45 @@ export default function ContentPage() {
                 video?.pause();
             }
             playback.phase = "idle";
+            setWaitingForResource(null);
         }
 
-        function synchronizeCcPlayback(request) {
-            const playback = ccPlaybackRef.current;
-            if (request.resource !== "cc" || playback.requestId !== request.id) return;
+        /** Reinicia o vídeo com o recurso assim que a primeira parte dele fica utilizável. */
+        function synchronizeGenerationPlayback(request) {
+            const playback = generationPlaybackRef.current;
+            if (playback.requestId !== request.id) return;
 
             const video = videoRef.current;
             if (!video) return;
 
-            const safeToStart = request.status === "completed" || request.safeToStart === true;
-            const safeToContinue = request.status === "completed" || request.safeToContinue === true;
+            const completed = request.status === "completed";
+            const safeToStart = completed || request.safeToStart === true;
+            const safeToContinue = completed || request.safeToContinue !== false;
+
             if (playback.phase === "waiting" && safeToStart) {
                 video.pause();
                 video.currentTime = 0;
                 playback.phase = "playing";
-                setRestartNotice(true);
-                setCaptionMode("cc");
-                recordAccessibilityActivation("cc");
+                setRestartNotice(request.resource);
+                setWaitingForResource(null);
+                if (request.resource === "cc") setCaptionMode("cc");
+                else setAudioDescriptionState({ contentId, enabled: true });
+                recordAccessibilityActivation(request.resource);
                 window.requestAnimationFrame(() => {
                     if (!cancelled) {
                         video.play().catch(() => {
-                            setNotice("Não foi possível iniciar a reprodução com legendas.");
+                            setNotice("Não foi possível iniciar a reprodução com o recurso gerado.");
                         });
                     }
                 });
             } else if (playback.phase === "playing" && !safeToContinue) {
+                // Só acontece se o vídeo ultrapassar o trecho já transcrito; retoma sozinho.
                 video.pause();
                 playback.phase = "safety-paused";
-            } else if (playback.phase === "safety-paused" && safeToStart) {
+            } else if (playback.phase === "safety-paused" && safeToContinue) {
                 playback.phase = "playing";
                 video.play().catch(() => {
-                    setNotice("Não foi possível retomar a reprodução com legendas.");
+                    setNotice("Não foi possível retomar a reprodução com o recurso gerado.");
                 });
             }
         }
@@ -559,11 +597,9 @@ export default function ContentPage() {
         async function pollRequest() {
             try {
                 const video = videoRef.current;
-                const playback = ccPlaybackRef.current;
+                const playback = generationPlaybackRef.current;
                 const currentTime =
-                    generationRequest.resource === "cc" &&
-                    playback.requestId === generationRequest.id &&
-                    playback.phase === "waiting"
+                    playback.requestId === generationRequest.id && playback.phase === "waiting"
                         ? 0
                         : video?.currentTime || 0;
                 if (partialCcRef.current.requestId !== generationRequest.id) {
@@ -595,25 +631,44 @@ export default function ContentPage() {
                     if (partialState.subtitles.length > 0) {
                         partialCaptionData = createPartialCaptionData(partialState.subtitles);
                     }
-                    synchronizeCcPlayback(request);
                 }
+
+                // Cada bloco de AD recém-sintetizado já entra na reprodução em andamento.
+                if (
+                    request.resource === "ad" &&
+                    (request.readySegmentCount || 0) > readySegmentsRef.current
+                ) {
+                    readySegmentsRef.current = request.readySegmentCount;
+                    const snapshot = await getPlayerAccessibility(contentId);
+                    if (cancelled) return;
+                    setResourceSnapshot({ contentId, resources: snapshot.resources });
+                }
+
+                synchronizeGenerationPlayback(request);
 
                 if (request.status === "completed") {
                     const snapshot = await getPlayerAccessibility(contentId);
                     if (cancelled) return;
                     setResourceSnapshot({ contentId, resources: snapshot.resources });
+                    const alreadyPlaying = generationPlaybackRef.current.phase === "playing";
                     if (
                         generationRequest.resource === "cc" &&
                         snapshot.resources.cc.state === "available" &&
-                        ccPlaybackRef.current.phase !== "playing"
+                        !alreadyPlaying
                     ) {
                         setCaptionMode("cc");
                         recordAccessibilityActivation("cc");
                     }
-                    if (generationRequest.resource === "ad" && snapshot.resources.ad.state === "available") {
+                    if (
+                        generationRequest.resource === "ad" &&
+                        snapshot.resources.ad.state === "available" &&
+                        !alreadyPlaying
+                    ) {
                         setAudioDescriptionState({ contentId, enabled: true });
                         recordAccessibilityActivation("ad");
                     }
+                    generationPlaybackRef.current.phase = "idle";
+                    setWaitingForResource(null);
                     setGenerationRequest(null);
                     return;
                 }
@@ -637,29 +692,39 @@ export default function ContentPage() {
                         },
                     }));
                     setNotice(request.error || request.statusMessage || "A geração falhou. Você pode tentar novamente.");
-                    stopCcPlaybackAfterFailure();
+                    stopPlaybackAfterFailure();
                     setGenerationRequest(null);
                     return;
                 }
 
-                setResourceSnapshot((current) => ({
-                    contentId,
-                    resources: {
-                        ...(current.contentId === contentId && current.resources
+                setResourceSnapshot((current) => {
+                    const base =
+                        current.contentId === contentId && current.resources
                             ? current.resources
-                            : legacyResources(content)),
-                        [generationRequest.resource]: {
-                            state: "generating",
-                            canGenerate: true,
-                            requestId: request.id,
-                            progressPercent: request.progressPercent,
-                            statusMessage: request.statusMessage,
-                            ...(request.resource === "cc"
-                                ? { partialCaptionData: partialCaptionData || null }
-                                : {}),
+                            : legacyResources(content);
+                    const existing = base[generationRequest.resource] || {};
+                    // Recurso já tocável (AD parcial) continua disponível enquanto o resto é gerado.
+                    const playable = existing.state === "available";
+
+                    return {
+                        contentId,
+                        resources: {
+                            ...base,
+                            [generationRequest.resource]: {
+                                ...existing,
+                                state: playable ? "available" : "generating",
+                                canGenerate: !playable,
+                                partial: true,
+                                requestId: request.id,
+                                progressPercent: request.progressPercent,
+                                statusMessage: request.statusMessage,
+                                ...(request.resource === "cc"
+                                    ? { partialCaptionData: partialCaptionData || null }
+                                    : {}),
+                            },
                         },
-                    },
-                }));
+                    };
+                });
             } catch (error) {
                 if (cancelled) return;
                 consecutiveErrors += 1;
@@ -681,7 +746,7 @@ export default function ContentPage() {
                             },
                         },
                     }));
-                    stopCcPlaybackAfterFailure();
+                    stopPlaybackAfterFailure();
                     setGenerationRequest(null);
                     return;
                 }
@@ -698,9 +763,15 @@ export default function ContentPage() {
 
     useEffect(() => {
             if (!restartNotice) return undefined;
-            const timer = window.setTimeout(() => setRestartNotice(false), 5000);
+            const timer = window.setTimeout(() => setRestartNotice(null), 5000);
             return () => window.clearTimeout(timer);
     }, [restartNotice]);
+
+    useEffect(() => {
+            if (!playerHint) return undefined;
+            const timer = window.setTimeout(() => setPlayerHint(""), 1800);
+            return () => window.clearTimeout(timer);
+    }, [playerHint]);
 
     const handleAccessibilityShortcut = useCallback((feature) => {
         if (feature === "cc") {
@@ -739,10 +810,79 @@ export default function ContentPage() {
         Boolean(content)
     );
 
+    const SEEK_STEP_SECONDS = 10;
+    const VOLUME_STEP = 0.1;
+
+    /**
+     * Com o foco "solto" (fora dos botões), as setas controlam o vídeo como num controle remoto.
+     * Enquanto a primeira parte de um recurso é aguardada, o vídeo fica parado de propósito.
+     */
+    const handleIdleRemoteKey = useCallback((action) => {
+        const video = videoRef.current;
+        if (!video || !content?.videoUrl) return false;
+
+        const waiting =
+            generationPlaybackRef.current.phase === "waiting" ||
+            generationPlaybackRef.current.phase === "safety-paused";
+
+        if (action === "left" || action === "right") {
+            if (!Number.isFinite(video.duration)) return false;
+            const step = action === "right" ? SEEK_STEP_SECONDS : -SEEK_STEP_SECONDS;
+            video.currentTime = Math.min(
+                Math.max(0, video.currentTime + step),
+                Math.max(0, video.duration - 0.1)
+            );
+            return true;
+        }
+
+        if (action === "up" || action === "down") {
+            const step = action === "up" ? VOLUME_STEP : -VOLUME_STEP;
+            video.muted = false;
+            video.volume = Math.min(1, Math.max(0, Number((video.volume + step).toFixed(2))));
+            setPlayerHint(`Volume ${Math.round(video.volume * 100)}%`);
+            return true;
+        }
+
+        if (action === "select") {
+            if (waiting) {
+                setNotice("A reprodução recomeça assim que a primeira parte do recurso ficar pronta.");
+                return true;
+            }
+            if (video.paused) {
+                video.play().catch(() => setNotice("Não foi possível iniciar a reprodução do vídeo."));
+            } else {
+                video.pause();
+            }
+            return true;
+        }
+
+        return false;
+    }, [content?.videoUrl]);
+
+    useRemoteNavigation(handleIdleRemoteKey);
+
+    const adResourceRef = useRef(resources.ad);
+    useEffect(() => {
+        adResourceRef.current = resources.ad;
+    });
+    // Chave por valor: durante a geração o objeto do recurso é recriado a cada consulta, mas o
+    // efeito só precisa reagir quando o conjunto de blocos realmente muda.
+    const adSegmentsKey = useMemo(
+        () =>
+            [
+                resources.ad.state,
+                resources.ad.legacyUrl || "",
+                ...(resources.ad.segments || []).map(
+                    (segment) => `${segment.id}:${segment.begin}:${segment.end}:${segment.audioUrl}`
+                ),
+            ].join("|"),
+        [resources.ad]
+    );
+
     useEffect(() => {
         const video = videoRef.current;
         const audio = audioDescriptionRef.current;
-        const adResource = resources.ad;
+        const adResource = adResourceRef.current;
         const segments = adResource.segments || [];
         const legacyUrl = adResource.legacyUrl;
 
@@ -774,13 +914,16 @@ export default function ContentPage() {
                 return;
             }
 
-            if (!activeSegment || activeSegment.id !== segment.id || audio.src !== new URL(segment.audioUrl, window.location.href).href) {
-                activeSegment = segment;
+            // Comparar pela URL já carregada evita recarregar (e reiniciar) a narração em andamento
+            // quando novos blocos chegam e o efeito é remontado.
+            const resolvedUrl = new URL(segment.audioUrl, window.location.href).href;
+            if (audio.src !== resolvedUrl) {
                 playbackFailed = false;
                 audio.pause();
                 audio.src = segment.audioUrl;
                 audio.load();
             }
+            activeSegment = segment;
 
             if (audio.readyState < 1 || playbackFailed) return;
 
@@ -837,7 +980,7 @@ export default function ContentPage() {
             audio.removeEventListener("error", handleAudioError);
             audio.pause();
         };
-    }, [audioDescriptionEnabled, contentId, resources.ad]);
+    }, [audioDescriptionEnabled, contentId, adSegmentsKey]);
 
     function selectCaptionMode(mode) {
         const activating = captionMode !== mode;
@@ -885,10 +1028,10 @@ export default function ContentPage() {
     function playFromStart() {
         if (!videoRef.current) return;
         if (
-            ccPlaybackRef.current.phase === "waiting" ||
-            ccPlaybackRef.current.phase === "safety-paused"
+            generationPlaybackRef.current.phase === "waiting" ||
+            generationPlaybackRef.current.phase === "safety-paused"
         ) {
-            setNotice("A reprodução está pausada para manter a sincronização das legendas.");
+            setNotice("A reprodução recomeça assim que a primeira parte do recurso ficar pronta.");
             return;
         }
 
@@ -912,6 +1055,9 @@ export default function ContentPage() {
                 ? ccResource.partialCaptionData
                 : undefined;
     const ccRenderable = ccAvailable || Boolean(ccCaptionData);
+    const pendingResource = waitingForResource || startingResource;
+    const pendingProgress =
+        (pendingResource === "ad" ? adResource.progressPercent : ccResource.progressPercent) || 0;
 
     if (!content) {
         return (
@@ -1230,37 +1376,34 @@ export default function ContentPage() {
         {playerWrapperRef.current &&
         createPortal(
         <>
-        {!restartNotice &&
-            (generationRequest?.resource || startingResource) &&
-            ((generationRequest?.resource || startingResource) === "ad"
-                ? adResource.state !== "available" && adResource.state !== "failed"
-                : ccResource.state !== "available" && ccResource.state !== "failed") && (
-            <div className="generation-status-card" role="status" aria-live="polite">
+        {pendingResource && (
+            <div className="generation-status-badge" role="status" aria-live="polite">
                 <span className="generation-spinner" aria-hidden="true" />
-                <div>
-                    <strong>
-                        {(generationRequest?.resource || startingResource) === "ad"
-                            ? "Gerando audiodescrição"
-                            : "Gerando legendas"}
-                    </strong>
-                    <span>
-                        {(generationRequest?.resource || startingResource) === "ad"
-                            ? "Aguarde um pouco enquanto a audiodescrição é preparada."
-                            : "Aguarde um pouco e o vídeo será reiniciado."}
-                        {(ccResource.state === "generating" && ccResource.progressPercent > 0
-                            ? ` ${ccResource.progressPercent}%`
-                            : adResource.state === "generating" && adResource.progressPercent > 0
-                                ? ` ${adResource.progressPercent}%`
-                                : "")}
+                {pendingProgress > 0 && (
+                    <span className="generation-status-percent" aria-hidden="true">
+                        {pendingProgress}%
                     </span>
-                </div>
+                )}
+                <span className="visually-hidden">
+                    {`Gerando ${pendingResource === "ad" ? "audiodescrição" : "legendas"}. O vídeo recomeça assim que a primeira parte ficar pronta.`}
+                </span>
+            </div>
+        )}
+
+        {playerHint && (
+            <div className="player-hint-badge" role="status" aria-live="polite">
+                {playerHint}
             </div>
         )}
 
         {restartNotice && (
             <div className="generation-restart-card" role="status" aria-live="polite">
                 <strong>Vídeo voltou ao início</strong>
-                <span>As legendas geradas já estão disponíveis.</span>
+                <span>
+                    {restartNotice === "ad"
+                        ? "A audiodescrição já está sendo reproduzida; o restante continua sendo gerado."
+                        : "As legendas geradas já estão disponíveis; o restante continua sendo gerado."}
+                </span>
             </div>
         )}
 
@@ -1312,8 +1455,8 @@ export default function ContentPage() {
 
                     <p className="generation-dialog-note" id="generation-dialog-note">
                         {generationConfirmation === "cc"
-                            ? "O vídeo aguardará em segundo plano até haver legendas suficientes e então começará do início com CC."
-                            : "O vídeo continuará em reprodução e retrocederá alguns segundos para dar tempo ao processamento."}
+                            ? "O vídeo pausa e volta ao início assim que as primeiras legendas ficarem prontas; o restante é gerado durante a reprodução."
+                            : "O vídeo pausa e volta ao início assim que a primeira narração ficar pronta; as demais entram durante a reprodução."}
                     </p>
 
                     <div className="generation-dialog-warning">

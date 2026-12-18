@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search, Settings, UserRound, ChevronRight, ChevronLeft } from "lucide-react";
 
+import { useRemoteNavigation } from "../hooks/useRemoteNavigation";
+
 const apps = [
   { name: "NETFLIX", image: "/home/netflix.png" },
   { name: "HBO Max", image: "/home/hbomax.png" },
@@ -105,6 +107,8 @@ export default function Home() {
   const appsRef = useRef(null);
   const exploreRef = useRef(null);
   const disneyRef = useRef(null);
+  useRemoteNavigation();
+
   const appCues = useCarouselCues(appsRef);
   const exploreCues = useCarouselCues(exploreRef);
   const disneyCues = useCarouselCues(disneyRef);

@@ -10,6 +10,9 @@ import { assetService } from './assetService';
 import { projectService } from './projectService';
 import { localStorageManager } from '../storage/localStorage';
 
+/** Intervalo da esteira de AD: ritmo com que novas descrições são buscadas e mandadas para a síntese. */
+const AD_PUMP_INTERVAL_MS = 400;
+
 type PlayerResourceName = 'cc' | 'ad';
 type ResourceState = 'available' | 'missing' | 'generating' | 'failed';
 type GenerationStatus = 'pending' | 'processing' | 'completed' | 'failed';
@@ -30,6 +33,8 @@ interface PlayerResource {
   requestId?: string;
   progressPercent?: number;
   statusMessage?: string;
+  /** Recurso utilizável, porém ainda crescendo em segundo plano. */
+  partial?: boolean;
 }
 
 interface AudioDescriptionSegment {
@@ -51,6 +56,9 @@ interface PlayerGenerationRequest {
   statusMessage: string;
   error?: string;
   createdAt: string;
+  /** AD: roteiro em construção e quantos blocos já estão sintetizados e tocáveis. */
+  scriptAssetId?: string;
+  readySegmentCount?: number;
 }
 
 interface PlayerContent {
@@ -67,7 +75,7 @@ interface PlayerContext {
 
 export function getCcSafetyMarginSeconds(): number {
   const configured = process.env.PLAYER_CC_SAFETY_MARGIN_SECONDS;
-  if (configured === undefined || configured.trim() === '') return 60;
+  if (configured === undefined || configured.trim() === '') return 10;
 
   const margin = Number(configured);
   if (!Number.isFinite(margin) || margin <= 0) {
@@ -94,7 +102,9 @@ export function getCcPlaybackWindow(
   }
 
   const marginSeconds = processedUntilSeconds - currentTime;
-  const pauseMarginSeconds = safetyMarginSeconds / 2;
+  // A reprodução só para quando o vídeo ultrapassa o trecho já transcrito: enquanto houver legenda
+  // à frente, o vídeo segue e o Whisper continua em segundo plano.
+  const pauseMarginSeconds = 0;
   return {
     processedUntilSeconds,
     currentTime,
@@ -102,7 +112,7 @@ export function getCcPlaybackWindow(
     pauseMarginSeconds,
     marginSeconds,
     safeToStart: completed || marginSeconds >= safetyMarginSeconds,
-    safeToContinue: completed || marginSeconds >= pauseMarginSeconds,
+    safeToContinue: completed || marginSeconds > pauseMarginSeconds,
   };
 }
 
@@ -136,36 +146,53 @@ export function hasCwiCaptionData(data: unknown): data is Record<string, any> {
   );
 }
 
+function isPlayableAdItem(item: any, isAudioFileReady: (url: string) => boolean): boolean {
+  return (
+    typeof item?.id === 'string' &&
+    Number.isFinite(item.begin) &&
+    Number.isFinite(item.end) &&
+    item.end > item.begin &&
+    typeof item.text === 'string' &&
+    item.text.trim().length > 0 &&
+    typeof item.audioUrl === 'string' &&
+    isAudioFileReady(item.audioUrl)
+  );
+}
+
+const toAdSegment = (item: any): AudioDescriptionSegment => ({
+  id: item.id,
+  begin: item.begin,
+  end: item.end,
+  text: item.text,
+  audioUrl: item.audioUrl,
+});
+
+/** Só devolve segmentos quando o roteiro inteiro está sintetizado (teste de completude). */
 export function getUsableAudioSegments(
   data: unknown,
   isAudioFileReady: (url: string) => boolean
 ): AudioDescriptionSegment[] | undefined {
   if (!isRecord(data) || !Array.isArray(data.items) || data.items.length === 0) return undefined;
+  if (!data.items.every((item: any) => isPlayableAdItem(item, isAudioFileReady))) return undefined;
+  return data.items.map(toAdSegment);
+}
 
-  const segments: AudioDescriptionSegment[] = [];
-  for (const item of data.items) {
-    if (
-      typeof item?.id !== 'string' ||
-      !Number.isFinite(item.begin) ||
-      !Number.isFinite(item.end) ||
-      item.end <= item.begin ||
-      typeof item.text !== 'string' ||
-      item.text.trim().length === 0 ||
-      typeof item.audioUrl !== 'string' ||
-      !isAudioFileReady(item.audioUrl)
-    ) {
-      return undefined;
-    }
-
-    segments.push({
-      id: item.id,
-      begin: item.begin,
-      end: item.end,
-      text: item.text,
-      audioUrl: item.audioUrl,
-    });
-  }
-  return segments;
+/**
+ * Devolve só os segmentos já prontos. É o que permite tocar a audiodescrição enquanto o restante
+ * ainda está sendo gerado, e impede que a falha de um bloco derrube o recurso inteiro.
+ */
+export function getReadyAudioSegments(
+  data: unknown,
+  isAudioFileReady: (url: string) => boolean
+): AudioDescriptionSegment[] {
+  if (!isRecord(data) || !Array.isArray(data.items)) return [];
+  return data.items
+    .filter((item: any) => isPlayableAdItem(item, isAudioFileReady))
+    .map(toAdSegment)
+    .sort(
+      (left: AudioDescriptionSegment, right: AudioDescriptionSegment) =>
+        left.begin - right.begin || left.end - right.end
+    );
 }
 
 export class PlayerAccessError extends Error {
@@ -214,7 +241,9 @@ class PlayerAccessibilityService {
         ? this.findValidCcAsset(context)
         : this.findAvailableAudioDescription(context);
 
-    if (available) {
+    // Uma AD parcial (gerada pela metade numa tentativa anterior) não dispensa uma nova geração.
+    const satisfied = available && (resource === 'cc' || (available as any).complete === true);
+    if (satisfied) {
       return {
         alreadyAvailable: true,
         resource: this.getResources(contentId).resources[resource],
@@ -315,13 +344,20 @@ class PlayerAccessibilityService {
   private resourceState(
     context: PlayerContext,
     resource: PlayerResourceName,
-    available?: { asset: Asset; data?: Record<string, any>; url?: string; segments?: PlayerResource['segments'] }
+    available?: {
+      asset: Asset;
+      data?: Record<string, any>;
+      url?: string;
+      segments?: PlayerResource['segments'];
+      complete?: boolean;
+    }
   ): PlayerResource {
     const key = this.requestKey(context.project.id, resource);
     const activeId = this.activeRequests.get(key);
     const activeRequest = activeId ? this.requests.get(activeId) : undefined;
 
     if (available) {
+      const stillGenerating = Boolean(activeRequest && this.isActive(activeRequest));
       return {
         state: 'available',
         canGenerate: false,
@@ -332,6 +368,14 @@ class PlayerAccessibilityService {
               ...(available.data ? { captionData: available.data } : {}),
             }
           : { segments: available.segments }),
+        ...(stillGenerating
+          ? {
+              partial: true,
+              requestId: activeRequest!.id,
+              progressPercent: activeRequest!.progressPercent,
+              statusMessage: activeRequest!.statusMessage,
+            }
+          : {}),
       };
     }
 
@@ -398,14 +442,23 @@ class PlayerAccessibilityService {
     return undefined;
   }
 
+  /**
+   * Audiodescrição tocável: os blocos já sintetizados do roteiro mais recente. `complete` indica
+   * que não falta mais nada — só então uma nova solicitação é considerada desnecessária.
+   */
   private findAvailableAudioDescription(context: PlayerContext) {
     for (const asset of this.newestFirst(
       context.assets.filter((item) => item.type === 'audio_description_script')
     )) {
-      const segments = getUsableAudioSegments(asset.data, (url) =>
+      const segments = getReadyAudioSegments(asset.data, (url) =>
         this.isAudioFileReady(url, context.project.id)
       );
-      if (segments) return { asset, data: asset.data, segments };
+      if (segments.length === 0) continue;
+
+      const total = isRecord(asset.data) && Array.isArray(asset.data.items) ? asset.data.items.length : 0;
+      const complete =
+        isRecord(asset.data) && asset.data.complete === true && segments.length === total;
+      return { asset, data: asset.data, segments, complete };
     }
     return undefined;
   }
@@ -500,7 +553,7 @@ class PlayerAccessibilityService {
         resource === 'cc'
           ? this.findValidCcAsset(context)
           : this.findAvailableAudioDescription(context);
-      if (available) continue;
+      if (available && (resource === 'cc' || (available as any).complete === true)) continue;
 
       const activeTask =
         resource === 'cc'
@@ -574,65 +627,241 @@ class PlayerAccessibilityService {
     }
   }
 
+  /**
+   * Esteira da audiodescrição: o roteiro publica cada descrição assim que o modelo a devolve, e
+   * cada lote recém-chegado é sintetizado na hora. O player já pode tocar o primeiro bloco enquanto
+   * o resto continua sendo escrito.
+   */
   private async generateAudioDescription(
     request: PlayerGenerationRequest,
     context: PlayerContext
   ): Promise<void> {
     request.status = 'processing';
+    request.statusMessage = 'Gerando roteiro de audiodescrição';
+    request.readySegmentCount = 0;
+
+    const scriptAsset = this.resolveStreamingScriptAsset(context);
+    request.scriptAssetId = scriptAsset.id;
+
+    const synthesized = new Set<string>(
+      this.scriptItems(scriptAsset.id)
+        .filter((item) => typeof item?.audioUrl === 'string')
+        .map((item) => String(item.id))
+    );
+    request.readySegmentCount = synthesized.size;
+
     try {
-      let scriptAsset = this.findValidScriptAsset(context);
       let scriptTask = this.findActiveTask(
         context,
         'audio_description.generate_script',
         'ai-audio-description'
       );
-      if (scriptTask) {
-        request.statusMessage = 'Gerando roteiro de audiodescrição';
-        await this.waitForTask(request, scriptTask.id, 0, 45);
-        if (scriptTask.status !== 'completed') {
-          throw new Error(scriptTask.error || 'Não foi possível gerar o roteiro de audiodescrição.');
-        }
-        scriptAsset = this.findValidScriptAsset(this.resolveContext(request.contentId));
-        if (!scriptAsset) throw new Error('O roteiro gerado não foi persistido como asset do projeto.');
-      } else if (!scriptAsset) {
-        request.statusMessage = 'Gerando roteiro de audiodescrição';
+      // Um roteiro de uma tentativa anterior é reaproveitado: refazê-lo custaria minutos no modelo
+      // local e só falta sintetizar o que ficou sem áudio.
+      const hasScript = this.scriptItems(scriptAsset.id).length > 0;
+      if (!scriptTask && !hasScript) {
         scriptTask = taskManager.createTask(
-            context.project.id,
-            'audio_description.generate_script',
-            [context.video.id],
-            'ai-audio-description',
-            {}
-          );
-        await this.waitForTask(request, scriptTask.id, 0, 45);
-        if (scriptTask.status !== 'completed') {
-          throw new Error(scriptTask.error || 'Não foi possível gerar o roteiro de audiodescrição.');
-        }
-        scriptAsset = this.findValidScriptAsset(this.resolveContext(request.contentId));
-        if (!scriptAsset) throw new Error('O roteiro gerado não foi persistido como asset do projeto.');
-      }
-
-      const existingAudioTask = this.findActiveAudioTask(context, scriptAsset.id);
-      const audioTask =
-        existingAudioTask ??
-        taskManager.createTask(
           context.project.id,
-          'audio_description.generate_audio',
-          [context.video.id, scriptAsset.id],
-          'piper-tts',
-          {}
+          'audio_description.generate_script',
+          [context.video.id],
+          'ai-audio-description',
+          { streamCues: true, scriptAssetId: scriptAsset.id }
         );
-      request.statusMessage = 'Sintetizando segmentos de audiodescrição';
-      await this.waitForTask(request, audioTask.id, 45, 55);
+      }
+      request.taskId = scriptTask?.id;
 
-      if (audioTask.status !== 'completed') {
-        throw new Error(audioTask.error || 'Não foi possível sintetizar os segmentos de audiodescrição.');
+      let lastScriptError: string | undefined;
+      let lastSynthesisError: string | undefined;
+
+      while (true) {
+        const task = scriptTask ? taskManager.getTask(scriptTask.id) : undefined;
+        if (scriptTask && !task) throw new Error('A tarefa de geração não está mais disponível.');
+
+        if (task) request.progressPercent = Math.min(95, Math.max(1, task.progressPercent));
+
+        const pendingIds = this.appendPendingCues(scriptAsset.id, task, synthesized);
+        if (pendingIds.length > 0) {
+          const total = synthesized.size + pendingIds.length;
+          request.statusMessage = `Sintetizando locução ${synthesized.size + 1} de ${total}`;
+          if (!task) {
+            request.progressPercent = Math.min(95, Math.max(1, Math.round((synthesized.size / total) * 90)));
+          }
+          const failure = await this.synthesizeAdItems(context, scriptAsset.id, pendingIds);
+          if (failure) lastSynthesisError = failure;
+          for (const id of pendingIds) synthesized.add(id);
+          request.readySegmentCount = this.readySegmentCount(scriptAsset.id, context.project.id);
+          continue;
+        }
+
+        if (!task || task.status === 'completed') break;
+        if (task.status === 'failed' || task.status === 'cancelled') {
+          lastScriptError = task.error || task.statusMessage;
+          break;
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, AD_PUMP_INTERVAL_MS));
       }
-      if (!this.findAvailableAudioDescription(this.resolveContext(request.contentId))) {
-        throw new Error('Nem todos os arquivos de áudio da audiodescrição estão prontos.');
+
+      // Uma tarefa adotada da rota genérica /api/tasks não publica cues parciais: nesse caso o
+      // roteiro completo aparece como asset próprio e é sintetizado de uma vez.
+      let ready = this.readySegmentCount(scriptAsset.id, context.project.id);
+      if (ready === 0) {
+        const produced = this.findValidScriptAsset(this.resolveContext(request.contentId));
+        if (produced && produced.id !== scriptAsset.id) {
+          request.statusMessage = 'Sintetizando segmentos de audiodescrição';
+          const failure = await this.synthesizeAdItems(
+            context,
+            produced.id,
+            this.scriptItems(produced.id).map((item) => String(item.id))
+          );
+          if (failure) lastSynthesisError = failure;
+          ready = this.readySegmentCount(produced.id, context.project.id);
+          if (ready > 0) {
+            this.discardEmptyScriptAsset(scriptAsset.id, context.project.id);
+            request.scriptAssetId = produced.id;
+            request.readySegmentCount = ready;
+            this.finalizeScriptAsset(produced.id);
+            this.completeRequest(request);
+            return;
+          }
+        }
       }
+
+      request.readySegmentCount = ready;
+      if (ready === 0) {
+        throw new Error(
+          lastScriptError ||
+            lastSynthesisError ||
+            'Nenhum bloco de audiodescrição pôde ser gerado para este conteúdo.'
+        );
+      }
+
+      this.finalizeScriptAsset(scriptAsset.id);
       this.completeRequest(request);
+      if (lastScriptError || lastSynthesisError) {
+        request.statusMessage = `Audiodescrição parcial: ${ready} bloco(s) prontos (${lastScriptError || lastSynthesisError})`;
+      }
     } catch (error) {
+      this.discardEmptyScriptAsset(scriptAsset.id, context.project.id);
       this.failRequest(request, error);
+    }
+  }
+
+  /** Roteiro em construção a reaproveitar, ou um novo vazio para a esteira preencher. */
+  private resolveStreamingScriptAsset(context: PlayerContext): Asset {
+    const pending = this.newestFirst(
+      context.assets.filter(
+        (asset) =>
+          asset.type === 'audio_description_script' &&
+          isRecord(asset.data) &&
+          asset.data.complete !== true
+      )
+    )[0];
+    if (pending) return pending;
+
+    const created = assetService.createAsset(
+      context.project.id,
+      'audio_description_script',
+      'Roteiro AD (geração progressiva)',
+      { language: 'pt-BR', items: [], complete: false },
+      { type: 'system', id: 'player-accessibility' },
+      [context.video.id]
+    );
+    projectService.addAssetToProject(context.project.id, created.id);
+    return created;
+  }
+
+  private scriptItems(scriptAssetId: string): any[] {
+    const asset = assetService.getAsset(scriptAssetId);
+    return isRecord(asset?.data) && Array.isArray(asset.data.items) ? asset.data.items : [];
+  }
+
+  /** Copia para o roteiro as descrições que a tarefa publicou e ainda não estão lá. */
+  private appendPendingCues(
+    scriptAssetId: string,
+    task: AsyncTask | undefined,
+    synthesized: Set<string>
+  ): string[] {
+    const cues = task?.partialAdOutput?.cues ?? [];
+    const items = this.scriptItems(scriptAssetId);
+    const knownIds = new Set(items.map((item) => String(item?.id)));
+    const newItems = cues
+      .filter((cue) => !knownIds.has(cue.id) && !synthesized.has(cue.id))
+      .map((cue) => ({
+        id: cue.id,
+        begin: cue.begin,
+        end: cue.end,
+        text: cue.text,
+        type: 'narration' as const,
+      }));
+
+    const pendingIds = [
+      ...items.filter((item) => !synthesized.has(String(item?.id))).map((item) => String(item.id)),
+      ...newItems.map((item) => item.id),
+    ];
+    if (newItems.length === 0) return pendingIds;
+
+    const asset = assetService.getAsset(scriptAssetId);
+    assetService.updateAssetData(
+      scriptAssetId,
+      undefined,
+      {
+        ...(isRecord(asset?.data) ? asset.data : { language: 'pt-BR' }),
+        items: [...items, ...newItems].sort((left, right) => left.begin - right.begin),
+        complete: false,
+      },
+      { type: 'system', id: 'player-accessibility' }
+    );
+    return pendingIds;
+  }
+
+  /** Sintetiza um lote com o Piper. Devolve a mensagem de erro quando o lote inteiro falha. */
+  private async synthesizeAdItems(
+    context: PlayerContext,
+    scriptAssetId: string,
+    targetItemIds: string[]
+  ): Promise<string | undefined> {
+    const audioTask =
+      this.findActiveAudioTask(context, scriptAssetId) ??
+      taskManager.createTask(
+        context.project.id,
+        'audio_description.generate_audio',
+        [context.video.id, scriptAssetId],
+        'piper-tts',
+        { targetItemIds }
+      );
+
+    while (true) {
+      const task = taskManager.getTask(audioTask.id);
+      if (!task) return 'A tarefa de síntese não está mais disponível.';
+      if (task.status === 'completed') return undefined;
+      if (task.status === 'failed' || task.status === 'cancelled') {
+        return task.error || task.statusMessage || 'Falha ao sintetizar a audiodescrição.';
+      }
+      await new Promise((resolve) => setTimeout(resolve, AD_PUMP_INTERVAL_MS));
+    }
+  }
+
+  private readySegmentCount(scriptAssetId: string, projectId: string): number {
+    const asset = assetService.getAsset(scriptAssetId);
+    return getReadyAudioSegments(asset?.data, (url) => this.isAudioFileReady(url, projectId)).length;
+  }
+
+  private finalizeScriptAsset(scriptAssetId: string): void {
+    const asset = assetService.getAsset(scriptAssetId);
+    if (!isRecord(asset?.data)) return;
+    assetService.updateAssetData(
+      scriptAssetId,
+      undefined,
+      { ...asset.data, complete: true },
+      { type: 'system', id: 'player-accessibility' }
+    );
+  }
+
+  private discardEmptyScriptAsset(scriptAssetId: string, projectId: string): void {
+    if (this.scriptItems(scriptAssetId).length === 0) {
+      assetService.deleteAsset(scriptAssetId);
+      projectService.removeAssetFromProject(projectId, scriptAssetId);
     }
   }
 
@@ -759,7 +988,12 @@ class PlayerAccessibilityService {
               Boolean(completed)
             ),
           }
-        : {}),
+        : {
+            // Basta um bloco sintetizado para o player reiniciar o vídeo já com audiodescrição.
+            readySegmentCount: request.readySegmentCount ?? 0,
+            safeToStart: Boolean(completed) || (request.readySegmentCount ?? 0) > 0,
+            safeToContinue: true,
+          }),
     };
   }
 

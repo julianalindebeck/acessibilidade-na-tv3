@@ -1,3 +1,5 @@
+import { dedupeAdjacentCaptions, wrapCaptionText } from '../../frontend/utils/captionLines.js';
+
 export type Segment = any;
 export type Character = any;
 export type IntonationStyle = any;
@@ -336,17 +338,17 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
  * Converts ASS parsed structure into TTMLDocument object for app native timeline rendering.
  */
 export function convertAssToTTMLDoc(parsed: AssParsed): any {
-  const subtitles = parsed.events.map((ev, idx) => {
-    return {
+  const subtitles = dedupeAdjacentCaptions(
+    parsed.events.map((ev, idx) => ({
       id: `whisper-${idx + 1}`,
       begin: ev.startSeconds,
       end: ev.endSeconds,
-      text: sanitizeSubtitleText(ev.text),
+      text: wrapCaptionText(sanitizeSubtitleText(ev.text)),
       color: '#FFFFFF',
       style: 'sdhStyle',
       region: 'bottomCenter',
-    };
-  });
+    }))
+  );
 
   return {
     metadata: {
@@ -368,10 +370,12 @@ export function convertAssToTTMLDoc(parsed: AssParsed): any {
     regions: {
       bottomCenter: {
         id: 'bottomCenter',
-        origin: '10% 70%',
-        extent: '80% 25%',
+        origin: '10% 65%',
+        extent: '80% 30%',
         displayAlign: 'after',
         textAlign: 'center',
+        // Sem isto, o TTML recorta (overflow padrão = hidden) a linha que passa da região.
+        overflow: 'visible',
       },
     },
     subtitles,

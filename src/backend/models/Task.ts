@@ -23,6 +23,20 @@ export interface PartialSubtitleOutput {
   updatedAt: string;
 }
 
+export interface PartialAdCue {
+  id: string;
+  begin: number;
+  end: number;
+  text: string;
+}
+
+/** Descrições que o roteiro de AD já produziu, publicadas antes da tarefa terminar. */
+export interface PartialAdOutput {
+  version: number;
+  cues: PartialAdCue[];
+  updatedAt: string;
+}
+
 export interface AsyncTask {
   id: string;
   projectId: string;
@@ -34,6 +48,7 @@ export interface AsyncTask {
   inputAssetIds: string[];
   producedAssetIds: string[];
   partialSubtitleOutput?: PartialSubtitleOutput;
+  partialAdOutput?: PartialAdOutput;
   /** Tarefas do mesmo projeto que precisam terminar antes desta começar. */
   dependsOnTaskIds?: string[];
   logs: string[];

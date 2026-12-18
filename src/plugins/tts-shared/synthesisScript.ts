@@ -17,20 +17,33 @@ export interface SynthesisSelection {
   itemsToProcess: any[];
 }
 
-/** Localiza o roteiro de AD e escolhe o bloco alvo (targetItemId) ou todos. */
-export function selectItemsForSynthesis(inputAssets: Asset[], targetItemId?: string): SynthesisSelection {
+/**
+ * Localiza o roteiro de AD e escolhe os blocos alvo: um (targetItemId), um lote (targetItemIds)
+ * ou todos. O lote é o que permite sintetizar a audiodescrição em partes, conforme o roteiro cresce.
+ */
+export function selectItemsForSynthesis(
+  inputAssets: Asset[],
+  targetItemId?: string,
+  targetItemIds?: string[]
+): SynthesisSelection {
   const scriptAsset = inputAssets.find((a) => a.type === 'audio_description_script');
   if (!scriptAsset || !scriptAsset.data || !scriptAsset.data.items) {
     throw new Error('Asset de Roteiro de Audiodescricao nao encontrado para sintese de audio.');
   }
 
+  const wanted = targetItemIds?.length ? new Set(targetItemIds) : undefined;
   const allItems: any[] = JSON.parse(JSON.stringify(scriptAsset.data.items));
-  const itemsToProcess = targetItemId ? allItems.filter((it) => it.id === targetItemId) : allItems;
+  const itemsToProcess = wanted
+    ? allItems.filter((it) => wanted.has(it.id))
+    : targetItemId
+      ? allItems.filter((it) => it.id === targetItemId)
+      : allItems;
 
   if (itemsToProcess.length === 0) {
+    const requested = wanted ? [...wanted].join(', ') : targetItemId;
     throw new Error(
-      targetItemId
-        ? `Item com ID "${targetItemId}" nao foi encontrado no roteiro.`
+      requested
+        ? `Item com ID "${requested}" nao foi encontrado no roteiro.`
         : 'Nenhum item disponivel para sintese.'
     );
   }

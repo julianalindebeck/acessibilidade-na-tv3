@@ -259,10 +259,15 @@ describe('player accessibility generation workflow', () => {
           text: 'Legenda parcial de teste.',
         },
       });
-      const unsafeWindow = playerAccessibilityService.getRequest(ccRequestId, 41, 1);
-      assert.equal(unsafeWindow?.marginSeconds, 29);
-      assert.equal(unsafeWindow?.safeToContinue, false);
-      assert.deepEqual(unsafeWindow?.partialUpdates, []);
+      // Com legenda ainda à frente do vídeo, a reprodução continua.
+      const narrowWindow = playerAccessibilityService.getRequest(ccRequestId, 41, 1);
+      assert.equal(narrowWindow?.marginSeconds, 29);
+      assert.equal(narrowWindow?.safeToContinue, true);
+      assert.deepEqual(narrowWindow?.partialUpdates, []);
+      // Só para quando o vídeo alcança o trecho ainda não transcrito.
+      const exhaustedWindow = playerAccessibilityService.getRequest(ccRequestId, 70, 1);
+      assert.equal(exhaustedWindow?.marginSeconds, 0);
+      assert.equal(exhaustedWindow?.safeToContinue, false);
       await waitForStatus(ccRequestId, 'completed');
       assert.equal(playerAccessibilityService.getResources('scooby-doo').resources.cc.state, 'available');
       assert.ok(activeCcTask.inputAssetIds.includes(videoAssetId));

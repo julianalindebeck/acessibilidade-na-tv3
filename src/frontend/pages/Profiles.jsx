@@ -7,6 +7,7 @@ import {
     X
 } from "lucide-react";
 import { useBackShortcut } from "../hooks/useBackShortcut";
+import { useRemoteNavigation } from "../hooks/useRemoteNavigation";
 import {
   getProfiles,
   getActiveProfile,
@@ -20,6 +21,7 @@ export default function Profiles() {
     const goBack = useCallback(() => navigate("/tv3"), [navigate]);
 
     useBackShortcut(goBack);
+    useRemoteNavigation();
 
     const [profiles, setProfiles] = useState(() => getProfiles());
 

@@ -524,6 +524,7 @@ def generate_ad(
     model: str,
     workspace: str | Path | None = None,
     progress: ProgressCallback | None = None,
+    on_description: Callable[[Description], None] | None = None,
 ) -> GenerateADResult:
     source = _validate_source(input_video)
     output = Path(output_vtt).expanduser().resolve()
@@ -539,11 +540,12 @@ def generate_ad(
                 model,
                 Path(temporary),
                 progress,
+                on_description,
             )
     work = Path(workspace).expanduser().resolve()
     work.mkdir(parents=True, exist_ok=True)
     return _generate_ad(
-        source, output, speech, openai_client, model, work, progress
+        source, output, speech, openai_client, model, work, progress, on_description
     )
 
 
@@ -555,6 +557,7 @@ def _generate_ad(
     model: str,
     workspace: Path,
     progress: ProgressCallback | None,
+    on_description: Callable[[Description], None] | None = None,
 ) -> GenerateADResult:
     info = _prepare_media(source)
     _progress(progress, "preparing", 1, 1)
@@ -675,9 +678,12 @@ def _generate_ad(
                 continue
 
         if text:
-            descriptions.append(Description(gap, text))
+            description = Description(gap, text)
+            descriptions.append(description)
             spoken.append(text)
             since, last_shot, last_text = gap.end, shot, text
+            if on_description is not None:
+                on_description(description)
         _progress(progress, "describing", index, len(gaps))
 
     if not descriptions:

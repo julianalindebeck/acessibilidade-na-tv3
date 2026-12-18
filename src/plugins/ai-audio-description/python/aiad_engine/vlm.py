@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 
+MAX_OUTPUT_TOKENS = 4000
+
+
 def is_content_filter_error(error: Exception) -> bool:
     if getattr(error, "status_code", None) != 400:
         return False
@@ -46,7 +49,7 @@ def generate_description(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": content},
         ],
-        max_completion_tokens=4000,
+        max_completion_tokens=MAX_OUTPUT_TOKENS,
     )
     choices = getattr(response, "choices", None) or ()
     if not choices:

@@ -18,9 +18,20 @@ const SCRIPT_PATH = path.join(PYTHON_DIR, 'generate_script.py');
 const EXIT_NO_GAPS = 5;
 
 interface GeneratedCue {
-  start: number;
+  id: string;
+  begin: number;
   end: number;
   text: string;
+}
+
+interface ScriptWarning {
+  stage: string;
+  error: string;
+}
+
+interface ScriptStreamResult {
+  cues: GeneratedCue[];
+  warnings: ScriptWarning[];
 }
 
 export function createAIAudioDescriptionPlugins(): AIAudioDescriptionPlugin[] {
@@ -85,9 +96,9 @@ export class AIAudioDescriptionPlugin implements PluginContract {
     const segmentsFile = this.writeSubtitleSegments(inputAssets);
     if (segmentsFile) logs.push('Usando a legenda existente do projeto para localizar as falas.');
 
-    let stdout: string;
+    let parsed: ScriptStreamResult;
     try {
-      stdout = await this.runPython(videoPath, config, segmentsFile, options, logs, onProgress);
+      parsed = await this.runPython(videoPath, config, segmentsFile, options, logs, onProgress);
     } catch (err: any) {
       if (options.signal?.aborted) throw new Error('Processamento cancelado pelo usuário.');
       const message = String(err.message).replace(/^\[ERRO\]\s*/, '');
@@ -99,18 +110,17 @@ export class AIAudioDescriptionPlugin implements PluginContract {
       if (segmentsFile) fs.rmSync(segmentsFile, { force: true });
     }
 
-    const parsed = JSON.parse(stdout) as { cues: GeneratedCue[]; warnings: Array<{ stage: string; error: string }> };
     for (const warning of parsed.warnings) logs.push(`[AVISO ${warning.stage}] ${warning.error}`);
 
-    const items = parsed.cues.map((cue) => ({
-      id: randomUUID(),
-      begin: Math.round(cue.start * 100) / 100,
-      end: Math.round(cue.end * 100) / 100,
-      text: cue.text,
-      type: 'narration' as const,
-    }));
+    const items = parsed.cues.map((cue) => ({ ...cue, type: 'narration' as const }));
     logs.push(`${items.length} descrições geradas.`);
     onProgress?.(100, `${items.length} descrições geradas.`);
+
+    // Na geração progressiva do player, as descrições já foram publicadas uma a uma e o roteiro
+    // pertence ao serviço do player — produzir um asset aqui duplicaria (e sobrescreveria) o dele.
+    if (options.streamCues) {
+      return { success: true, executionTimeMs: Date.now() - startTime, logs, producedAssets: [] };
+    }
 
     return {
       success: true,
@@ -120,7 +130,7 @@ export class AIAudioDescriptionPlugin implements PluginContract {
         {
           type: 'audio_description_script',
           title: `Roteiro AD (IA · ${config.model})`,
-          data: { language: 'pt-BR', items },
+          data: { language: 'pt-BR', items, complete: true },
           parentAssetIds: videoAsset ? [videoAsset.id] : [],
           metadata: { provider: config.provider, model: config.model, warnings: parsed.warnings.length },
         },
@@ -137,6 +147,10 @@ export class AIAudioDescriptionPlugin implements PluginContract {
     return file;
   }
 
+  /**
+   * Executa o script Python lendo o stdout linha a linha: cada descrição pronta é publicada na hora
+   * via `onPartialUpdate`, sem esperar o roteiro inteiro.
+   */
   private runPython(
     videoPath: string,
     config: LocalModelConfig,
@@ -144,7 +158,7 @@ export class AIAudioDescriptionPlugin implements PluginContract {
     options: Record<string, any>,
     logs: string[],
     onProgress?: (percent: number, message: string) => void
-  ): Promise<string> {
+  ): Promise<ScriptStreamResult> {
     const args = [
       SCRIPT_PATH,
       '--video', videoPath,
@@ -152,6 +166,8 @@ export class AIAudioDescriptionPlugin implements PluginContract {
       '--model', config.model,
       '--max-frames', String(config.maxFrames),
       '--whisper-model', config.whisperModel,
+      '--max-segments', String(config.maxSegments),
+      '--max-output-tokens', String(config.maxOutputTokens),
     ];
     if (segmentsFile) args.push('--segments-json', segmentsFile);
     args.push('--temperature', String(config.temperature));
@@ -163,9 +179,46 @@ export class AIAudioDescriptionPlugin implements PluginContract {
       });
       options.onRegisterChildProcess?.(child);
 
-      let out = '';
+      const cues: GeneratedCue[] = [];
+      const warnings: ScriptWarning[] = [];
+      let buffer = '';
       let err = '';
-      child.stdout.on('data', (chunk: Buffer) => (out += chunk.toString()));
+
+      const handleEvent = (event: Record<string, any>) => {
+        if (event.event === 'cue') {
+          const cue: GeneratedCue = {
+            id: randomUUID(),
+            begin: Math.round(Number(event.start) * 100) / 100,
+            end: Math.round(Number(event.end) * 100) / 100,
+            text: String(event.text || '').trim(),
+          };
+          if (!Number.isFinite(cue.begin) || !Number.isFinite(cue.end) || cue.end <= cue.begin || !cue.text) {
+            return;
+          }
+          cues.push(cue);
+          logs.push(`Descrição ${cues.length} em ${cue.begin}s: ${cue.text}`);
+          options.onPartialUpdate?.({ type: 'ad-cue', ...cue });
+        } else if (event.event === 'done') {
+          for (const warning of event.warnings || []) {
+            warnings.push({ stage: String(warning.stage), error: String(warning.error) });
+          }
+        }
+      };
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString();
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line.trim().startsWith('{')) continue;
+          try {
+            handleEvent(JSON.parse(line));
+          } catch {
+            // O stdout pode trazer mensagens de bibliotecas que não são JSON.
+          }
+        }
+      });
+
       child.stderr.on('data', (chunk: Buffer) => {
         const text = chunk.toString();
         err += text;
@@ -175,9 +228,10 @@ export class AIAudioDescriptionPlugin implements PluginContract {
           if (match) onProgress?.(parseInt(match[1], 10), match[2]);
         }
       });
+
       child.on('error', reject);
       child.on('close', (code: number | null) => {
-        if (code === 0) return resolve(out);
+        if (code === 0) return resolve({ cues, warnings });
         const lastError = err.split(/\r?\n/).filter((l) => l.includes('[ERRO]') || l.includes('Error')).pop();
         reject(Object.assign(new Error(lastError || `Falha no script Python (código ${code}).`), { exitCode: code }));
       });

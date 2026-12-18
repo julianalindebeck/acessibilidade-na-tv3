@@ -121,16 +121,39 @@ def replace_repetitive_segments(segments, retranscribe):
     return result
 
 
+MIN_SEGMENT_SECONDS = 1.2
+
+
 def _speech_segment(segment):
+    """Usa os limites do próprio segmento (já alinhados pelo VAD).
+
+    Encolher para o primeiro/último timestamp de palavra corta o fim da fala e faz a legenda sumir
+    antes da hora; aqui as palavras só podem estender o segmento, nunca encurtá-lo.
+    """
     start = segment.start
     end = segment.end
     if getattr(segment, "words", None):
-        start = max(start, segment.words[0].start)
-        end = min(end, segment.words[-1].end)
+        end = max(end, segment.words[-1].end)
     text = segment.text.strip()
     if not text:
         return None
     return {"start": round(start, 2), "end": round(end, 2), "text": text, "type": "speech"}
+
+
+def normalize_timings(segments):
+    """Ordena, impede sobreposição e dá um tempo mínimo de leitura a cada fala.
+
+    Duas legendas sobrepostas são desenhadas uma por cima da outra na mesma região, então o fim de
+    cada uma nunca passa do início da seguinte.
+    """
+    ordered = sorted(segments, key=lambda item: (item["start"], item["end"]))
+    for index, segment in enumerate(ordered):
+        end = max(segment["end"], segment["start"] + MIN_SEGMENT_SECONDS)
+        next_start = ordered[index + 1]["start"] if index + 1 < len(ordered) else None
+        if next_start is not None and next_start > segment["start"]:
+            end = min(end, next_start)
+        segment["end"] = round(max(end, segment["start"] + 0.2), 2)
+    return ordered
 
 
 def run_whisper_asr(audio_path, model_size="small"):
@@ -199,7 +222,8 @@ def run_whisper_asr(audio_path, model_size="small"):
         speech = replace_repetitive_segments(speech, retranscribe_without_repetition)
     except Exception as error:
         print(f"[AVISO] Não foi possível refazer um trecho repetitivo: {error}", file=sys.stderr)
-    return speech
+    # A retranscrição por trecho pode devolver segmentos fora de ordem; normaliza no fim.
+    return normalize_timings(speech)
 
 
 def main():

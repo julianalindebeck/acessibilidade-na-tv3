@@ -1,6 +1,6 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { contents } from "../data/contents";
 import {
   Search,
@@ -9,6 +9,7 @@ import {
   ChevronLeft,
 } from "lucide-react";
 import { useBackShortcut } from "../hooks/useBackShortcut";
+import { useRemoteNavigation } from "../hooks/useRemoteNavigation";
 import ProfileMenu from "../components/ProfileMenu";
 
 const channels = [
@@ -129,11 +130,16 @@ function GuideChannelRow({ channel, items }) {
 
 export default function TV3Home() {
   const navigate = useNavigate();
+  const location = useLocation();
   const goBack = useCallback(() => navigate("/"), [navigate]);
 
   useBackShortcut(goBack);
+  useRemoteNavigation();
 
-  const [activeTab, setActiveTab] = useState("Tela inicial");
+  // Voltar do player ("1") devolve o usuário à aba de onde ele saiu.
+  const [activeTab, setActiveTab] = useState(
+    () => location.state?.activeTab || "Tela inicial"
+  );
   const [selectedChannel, setSelectedChannel] = useState("Globo");
   const [notice, setNotice] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
